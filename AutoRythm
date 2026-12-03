@@ -1,0 +1,1646 @@
+--[[
+    AutoRhythm v2  |  Delta  |  Sistem Ritme V3 (PlaceId 92723157678288)
+
+    Yang berubah dari v1 (kenapa v1 banyak miss):
+    1. v1 menilai hit pakai waktu "sekarang". Kalau frame telat 80 ms, hasilnya Good/OK atau miss.
+       v2 kirim timestamp hit langsung ke pressLane (parameter ke-5) dan dijepit maksimal
+       +-MaxErrMs dari waktu note, jadi selalu masuk jendela Perfect (50 ms) walau frame lag.
+    2. v1 buang note yang telat > 0.17 s dan max 3 percobaan. v2 kejar semua note sampai
+       batas MissWindow game (0.2 s) dan boleh retry berkali-kali.
+    3. v1 cuma jalan di Heartbeat (setelah loop miss milik game). v2 jalan di PreRender
+       (sebelum Heartbeat game) + Heartbeat sebagai cadangan.
+    4. Note cepat: semua note yang jatuh tempo diproses dalam 1 frame, urut waktu, tiap lane
+       dengan timestamp-nya sendiri. Tap tidak lagi menahan lane (release ditunda cuma buat visual).
+    5. Lookahead adaptif: menekan sedikit lebih awal saat FPS tidak stabil (spike frame).
+       Ping tidak ikut dihitung karena judgement hit dilakukan lokal di client.
+]]
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local RepStorage = game:GetService("ReplicatedStorage")
+local UIS        = game:GetService("UserInputService")
+local LP         = Players.LocalPlayer
+
+local genv = (getgenv and getgenv()) or _G
+if genv.AutoRhythm and genv.AutoRhythm.Destroy then
+    pcall(genv.AutoRhythm.Destroy)
+end
+
+-------------------------------------------------------------------------
+-- NovolineUI (library, ditanam langsung)
+-------------------------------------------------------------------------
+local UI = (function()
+local TweenService = game:GetService("TweenService")
+
+-- palette (taken from the original)
+local C = {
+	PANEL = Color3.fromRGB(23, 23, 23),
+	STROKE = Color3.fromRGB(55, 55, 55),
+	ACCENT = Color3.fromRGB(226, 226, 226),
+	TEXT = Color3.fromRGB(244, 244, 244),
+	DIM = Color3.fromRGB(160, 160, 160),
+	DANGER = Color3.fromRGB(239, 68, 68),
+	BG = Color3.fromRGB(18, 18, 18),
+	CARD = Color3.fromRGB(30, 30, 30),
+	ELEVATED = Color3.fromRGB(40, 40, 40),
+	DIV = Color3.fromRGB(44, 44, 44),
+	SUB = Color3.fromRGB(205, 205, 205),
+	OFF = Color3.fromRGB(58, 58, 62),
+}
+
+local TINTS = {
+	gray = Color3.fromRGB(235, 235, 238),
+	blue = Color3.fromRGB(64, 186, 255),
+	purple = Color3.fromRGB(168, 120, 255),
+	success = Color3.fromRGB(56, 224, 186),
+	warn = Color3.fromRGB(245, 197, 66),
+	error = Color3.fromRGB(255, 96, 96),
+}
+
+local PANEL_W, PANEL_H, PILL_H = 580, 420, 52
+local FONT, FONT_BOLD = Enum.Font.GothamMedium, Enum.Font.GothamBold
+local QUINT = TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.Out)
+local INSTANT = TweenInfo.new(0)
+
+----------------------------------------------------------------------
+-- helpers
+----------------------------------------------------------------------
+local function new(class, props)
+	local o = Instance.new(class)
+	local parent = props.Parent
+	props.Parent = nil
+	for k, v in pairs(props) do
+		o[k] = v
+	end
+	if parent then
+		o.Parent = parent
+	end
+	return o
+end
+
+local function tw(o, info, goal)
+	local t = TweenService:Create(o, info, goal)
+	t:Play()
+	return t
+end
+
+local function round(o, r)
+	return new("UICorner", { Parent = o, CornerRadius = r == "full" and UDim.new(1, 0) or UDim.new(0, r) })
+end
+
+local function guiParent()
+	local ok, h = pcall(function()
+		return gethui and gethui()
+	end)
+	if ok and typeof(h) == "Instance" then
+		return h
+	end
+	local core = game:GetService("CoreGui")
+	local probe = Instance.new("Folder")
+	if pcall(function()
+		probe.Parent = core
+	end) then
+		probe:Destroy()
+		return core
+	end
+	return Players.LocalPlayer:WaitForChild("PlayerGui")
+end
+
+-- glass recipe: dark vertical gradient + soft white rim + dark glow
+local function glass(obj, radius, noShadow)
+	obj.BorderSizePixel = 0
+	local corner = obj:FindFirstChildOfClass("UICorner") or new("UICorner", { Parent = obj })
+	corner.CornerRadius = UDim.new(0, radius)
+	local surface = obj
+	if obj:IsA("CanvasGroup") then
+		obj.BackgroundTransparency = 1
+		surface = new("Frame", {
+			Parent = obj,
+			Name = "Surface",
+			Size = UDim2.fromScale(1, 1),
+			BorderSizePixel = 0,
+			ZIndex = 1,
+		})
+		round(surface, radius)
+	end
+	surface.BackgroundColor3 = Color3.new(1, 1, 1)
+	surface.BackgroundTransparency = 0
+	new("UIGradient", {
+		Parent = surface,
+		Name = "Body",
+		Rotation = 90,
+		Color = ColorSequence.new(Color3.fromRGB(8, 8, 9), Color3.fromRGB(26, 26, 28)),
+	})
+	local rim = new("UIStroke", {
+		Parent = surface,
+		Name = "Rim",
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Color = Color3.new(1, 1, 1),
+		Thickness = 1,
+	})
+	pcall(function()
+		rim.BorderStrokePosition = Enum.BorderStrokePosition.Inner
+	end)
+	new("UIGradient", {
+		Parent = rim,
+		Rotation = 90,
+		Transparency = NumberSequence.new({
+			NumberSequenceKeypoint.new(0, 0.84),
+			NumberSequenceKeypoint.new(0.5, 0.92),
+			NumberSequenceKeypoint.new(1, 0.78),
+		}),
+	})
+	if not noShadow then
+		pcall(function() -- UIShadow only exists on newer clients
+			new("UIShadow", {
+				Parent = obj,
+				Name = "DarkGlow",
+				Color = Color3.new(0, 0, 0),
+				BlurRadius = UDim.new(0, 26),
+				Offset = UDim2.fromOffset(0, 10),
+				Transparency = 0.45,
+				ZIndex = -1,
+			})
+		end)
+	end
+	return surface
+end
+
+local orders = setmetatable({}, { __mode = "k" })
+local function nextOrder(parent)
+	local n = (orders[parent] or 0) + 1
+	orders[parent] = n
+	return n
+end
+
+local function label(parent, text, props)
+	local p = {
+		Parent = parent,
+		BackgroundTransparency = 1,
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 14, 0.5, 0),
+		Size = UDim2.new(0.6, -18, 1, 0),
+		Font = FONT,
+		TextSize = 13,
+		TextColor3 = C.TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = text,
+	}
+	for k, v in pairs(props or {}) do
+		p[k] = v
+	end
+	return new("TextLabel", p)
+end
+
+local function fmt(v)
+	return tostring(math.floor(v * 1000 + 0.5) / 1000)
+end
+
+----------------------------------------------------------------------
+-- Window
+----------------------------------------------------------------------
+local UI = {}
+UI.__index = UI
+UI.Colors = C
+
+local Tab = {}
+Tab.__index = Tab
+
+function UI.new(opts)
+	opts = opts or {}
+	local self = setmetatable({}, UI)
+	self.conns, self.tabs, self.painters = {}, {}, {}
+	self.accent = opts.Accent or C.ACCENT
+	self.keybind = opts.Keybind or Enum.KeyCode.RightShift
+	self.mobile = UIS.TouchEnabled and not UIS.KeyboardEnabled
+	self.listening = false
+	self.open = false
+
+	local parent = guiParent()
+	local guiName = opts.Name or "NovolineUI"
+	for _, c in ipairs(parent:GetChildren()) do
+		if c.Name == guiName then
+			c:Destroy()
+		end
+	end
+	local gui = new("ScreenGui", {
+		Name = guiName,
+		ResetOnSpawn = false,
+		IgnoreGuiInset = true,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		DisplayOrder = 56,
+	})
+	pcall(function()
+		if syn and syn.protect_gui then
+			syn.protect_gui(gui)
+		end
+	end)
+	gui.Parent = parent
+	self.gui = gui
+
+	-- root: panel on top, pill below; anchored bottom-center so the pill never jumps
+	local root = new("Frame", {
+		Parent = gui,
+		Name = "Root",
+		AnchorPoint = Vector2.new(0.5, 1),
+		Position = UDim2.new(0.5, 0, 1, -24),
+		Size = UDim2.fromOffset(0, 0),
+		AutomaticSize = Enum.AutomaticSize.XY,
+		BackgroundTransparency = 1,
+	})
+	new("UIListLayout", {
+		Parent = root,
+		FillDirection = Enum.FillDirection.Vertical,
+		HorizontalAlignment = Enum.HorizontalAlignment.Center,
+		VerticalAlignment = Enum.VerticalAlignment.Bottom,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 10),
+	})
+	local scale = new("UIScale", { Parent = root })
+	self.root = root
+
+	local function updateScale()
+		local cam = workspace.CurrentCamera
+		local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+		scale.Scale = math.max(0.1, math.min(1, (vp.X - 24) / PANEL_W, (vp.Y - 116) / (PANEL_H + PILL_H + 34)))
+	end
+	updateScale()
+	local cam = workspace.CurrentCamera
+	if cam then
+		table.insert(self.conns, cam:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale))
+	end
+
+	-- content panel
+	local panel = new("CanvasGroup", {
+		Parent = root,
+		Name = "Panel",
+		LayoutOrder = 1,
+		Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+		GroupTransparency = 1,
+		Visible = false,
+	})
+	glass(panel, 26)
+	self.panel = panel
+	self.pages = new("Frame", {
+		Parent = panel,
+		Name = "Pages",
+		ZIndex = 2,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+	})
+	local close = new("TextButton", {
+		Parent = self.pages,
+		Name = "Close",
+		ZIndex = 5,
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -12, 0, 12),
+		Size = UDim2.fromOffset(28, 28),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 1,
+		AutoButtonColor = false,
+		Text = "×",
+		TextSize = 20,
+		Font = FONT,
+		TextColor3 = C.DIM,
+	})
+	round(close, "full")
+	close.MouseEnter:Connect(function()
+		tw(close, QUINT, { BackgroundTransparency = 0.9, TextColor3 = C.TEXT })
+	end)
+	close.MouseLeave:Connect(function()
+		tw(close, QUINT, { BackgroundTransparency = 1, TextColor3 = C.DIM })
+	end)
+	close.MouseButton1Click:Connect(function()
+		self:Close()
+	end)
+
+	-- pill bar (tab chips)
+	local pill = new("Frame", {
+		Parent = root,
+		Name = "Pill",
+		LayoutOrder = 2,
+		Size = UDim2.fromOffset(0, PILL_H),
+		AutomaticSize = Enum.AutomaticSize.X,
+		Active = true,
+	})
+	glass(pill, 26)
+	new("UIListLayout", {
+		Parent = pill,
+		FillDirection = Enum.FillDirection.Horizontal,
+		VerticalAlignment = Enum.VerticalAlignment.Center,
+		SortOrder = Enum.SortOrder.LayoutOrder,
+		Padding = UDim.new(0, 4),
+	})
+	new("UIPadding", { Parent = pill, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+	self.pill = pill
+
+	-- drag the pill (6px threshold so taps still count as clicks)
+	local drag
+	table.insert(self.conns, pill.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			drag = { start = i.Position, pos = root.Position, moved = false }
+		end
+	end))
+	table.insert(self.conns, UIS.InputChanged:Connect(function(i)
+		if drag and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			local d = i.Position - drag.start
+			if not drag.moved and d.Magnitude < 6 then
+				return
+			end
+			drag.moved = true
+			root.Position = UDim2.new(drag.pos.X.Scale, drag.pos.X.Offset + d.X, drag.pos.Y.Scale, drag.pos.Y.Offset + d.Y)
+		end
+	end))
+	table.insert(self.conns, UIS.InputEnded:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			drag = nil
+		end
+	end))
+
+	-- toast container
+	self.toasts = new("Frame", {
+		Parent = gui,
+		Name = "Toasts",
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -16, 0, 16),
+		Size = UDim2.new(0, 300, 1, -32),
+		BackgroundTransparency = 1,
+	})
+	new("UIListLayout", { Parent = self.toasts, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
+	if self.mobile then
+		new("UIScale", { Parent = self.toasts, Scale = 0.85 })
+	end
+
+	-- keyboard toggle
+	table.insert(self.conns, UIS.InputBegan:Connect(function(i, gp)
+		if gp or self.listening then
+			return
+		end
+		if i.UserInputType == Enum.UserInputType.Keyboard and i.KeyCode == self.keybind then
+			root.Visible = not root.Visible
+		end
+	end))
+
+	-- mobile floating button
+	if self.mobile then
+		local fab = new("TextButton", {
+			Parent = gui,
+			Name = "Fab",
+			AnchorPoint = Vector2.new(0, 0.5),
+			Position = UDim2.new(0, 12, 0.5, 0),
+			Size = UDim2.fromOffset(96, 32),
+			Text = opts.Title or "Menu",
+			Font = FONT_BOLD,
+			TextSize = 13,
+			TextColor3 = C.TEXT,
+			AutoButtonColor = false,
+		})
+		glass(fab, 16)
+		fab.MouseButton1Click:Connect(function()
+			root.Visible = not root.Visible
+		end)
+	end
+
+	self.title = opts.Title or "Novoline"
+	return self
+end
+
+function UI:_style(tab, active)
+	tw(tab.chip, QUINT, {
+		BackgroundTransparency = active and 0.9 or 1,
+		TextColor3 = active and C.TEXT or C.DIM,
+	})
+end
+
+function UI:Select(tab)
+	self.current = tab
+	for _, t in ipairs(self.tabs) do
+		t.page.Visible = (t == tab)
+		self:_style(t, t == tab)
+	end
+	if not self.open then
+		self.open = true
+		self.panel.Visible = true
+		tw(self.panel, QUINT, { GroupTransparency = 0 })
+	end
+end
+
+function UI:Close()
+	if not self.open then
+		return
+	end
+	self.open = false
+	if self.current then
+		self:_style(self.current, false)
+	end
+	tw(self.panel, QUINT, { GroupTransparency = 1 })
+	task.delay(0.2, function()
+		if not self.open then
+			self.panel.Visible = false
+		end
+	end)
+end
+
+function UI:Open(name)
+	for _, t in ipairs(self.tabs) do
+		if t.name == name then
+			return self:Select(t)
+		end
+	end
+end
+
+function UI:Toggle()
+	self.root.Visible = not self.root.Visible
+end
+
+function UI:SetAccent(color)
+	self.accent = color
+	for _, paint in ipairs(self.painters) do
+		paint(false)
+	end
+end
+
+function UI:Notify(title, text, duration, kind)
+	local tint = TINTS[kind or "gray"] or TINTS.gray
+	local live = {} -- keep at most 4 toasts, drop the oldest
+	for _, c in ipairs(self.toasts:GetChildren()) do
+		if c:IsA("CanvasGroup") then
+			table.insert(live, c)
+		end
+	end
+	table.sort(live, function(a, b)
+		return a.LayoutOrder < b.LayoutOrder
+	end)
+	while #live >= 4 do
+		table.remove(live, 1):Destroy()
+	end
+	local t = new("CanvasGroup", {
+		Parent = self.toasts,
+		LayoutOrder = nextOrder(self.toasts),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		GroupTransparency = 1,
+	})
+	glass(t, 16, true)
+	local body = new("Frame", {
+		Parent = t,
+		ZIndex = 2,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	})
+	new("UIPadding", {
+		Parent = body,
+		PaddingLeft = UDim.new(0, 34),
+		PaddingRight = UDim.new(0, 14),
+		PaddingTop = UDim.new(0, 12),
+		PaddingBottom = UDim.new(0, 12),
+	})
+	new("UIListLayout", { Parent = body, Padding = UDim.new(0, 2), SortOrder = Enum.SortOrder.LayoutOrder })
+	local dot = new("Frame", {
+		Parent = t,
+		ZIndex = 3,
+		Position = UDim2.fromOffset(14, 17),
+		Size = UDim2.fromOffset(10, 10),
+		BackgroundColor3 = tint,
+		BorderSizePixel = 0,
+	})
+	round(dot, "full")
+	new("TextLabel", {
+		Parent = body,
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		Font = FONT_BOLD,
+		TextSize = 13,
+		TextColor3 = C.TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		TextTruncate = Enum.TextTruncate.AtEnd,
+		Text = title or "",
+	})
+	if text and text ~= "" then
+		new("TextLabel", {
+			Parent = body,
+			LayoutOrder = 2,
+			Size = UDim2.new(1, 0, 0, 0),
+			AutomaticSize = Enum.AutomaticSize.Y,
+			BackgroundTransparency = 1,
+			Font = FONT,
+			TextSize = 12,
+			TextColor3 = C.SUB,
+			TextWrapped = true,
+			TextXAlignment = Enum.TextXAlignment.Left,
+			TextYAlignment = Enum.TextYAlignment.Top,
+			Text = text,
+		})
+	end
+	tw(t, QUINT, { GroupTransparency = 0 })
+	task.delay(duration or 4, function()
+		if t.Parent then
+			tw(t, QUINT, { GroupTransparency = 1 })
+			task.wait(0.22)
+			t:Destroy()
+		end
+	end)
+end
+
+function UI:Destroy()
+	for _, c in ipairs(self.conns) do
+		c:Disconnect()
+	end
+	self.gui:Destroy()
+end
+
+----------------------------------------------------------------------
+-- Tabs
+----------------------------------------------------------------------
+function UI:Tab(name, subtitle)
+	local win = self
+	local tab = setmetatable({ win = win, name = name }, Tab)
+
+	tab.page = new("Frame", {
+		Parent = self.pages,
+		Name = "Page_" .. name,
+		Size = UDim2.fromScale(1, 1),
+		BackgroundTransparency = 1,
+		Visible = false,
+	})
+	local header = new("Frame", {
+		Parent = tab.page,
+		Name = "Header",
+		Size = UDim2.new(1, 0, 0, 66),
+		BackgroundTransparency = 1,
+	})
+	new("TextLabel", {
+		Parent = header,
+		Position = UDim2.fromOffset(14, 9),
+		Size = UDim2.new(1, -60, 0, 28),
+		BackgroundTransparency = 1,
+		Font = FONT_BOLD,
+		TextSize = 23,
+		TextColor3 = C.TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = name,
+	})
+	new("TextLabel", {
+		Parent = header,
+		Position = UDim2.fromOffset(14, 39),
+		Size = UDim2.new(1, -60, 0, 18),
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = C.SUB,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = subtitle or "",
+	})
+
+	tab.scroll = new("ScrollingFrame", {
+		Parent = tab.page,
+		Name = "Scroll",
+		Position = UDim2.fromOffset(0, 66),
+		Size = UDim2.new(1, 0, 1, -66),
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 2,
+		ScrollBarImageColor3 = C.ACCENT,
+		ScrollBarImageTransparency = 0.6,
+		CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y,
+	})
+	new("UIListLayout", { Parent = tab.scroll, Padding = UDim.new(0, 8), SortOrder = Enum.SortOrder.LayoutOrder })
+	new("UIPadding", {
+		Parent = tab.scroll,
+		PaddingLeft = UDim.new(0, 10),
+		PaddingRight = UDim.new(0, 10),
+		PaddingTop = UDim.new(0, 4),
+		PaddingBottom = UDim.new(0, 12),
+	})
+
+	tab.chip = new("TextButton", {
+		Parent = self.pill,
+		Name = "Chip_" .. name,
+		LayoutOrder = #self.tabs + 1,
+		Size = UDim2.fromOffset(0, 36),
+		AutomaticSize = Enum.AutomaticSize.X,
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BackgroundTransparency = 1,
+		AutoButtonColor = false,
+		Text = name,
+		Font = FONT,
+		TextSize = 13,
+		TextColor3 = C.DIM,
+	})
+	round(tab.chip, "full")
+	new("UIPadding", { Parent = tab.chip, PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14) })
+	tab.chip.MouseButton1Click:Connect(function()
+		if win.open and win.current == tab then
+			win:Close()
+		else
+			win:Select(tab)
+		end
+	end)
+
+	table.insert(self.tabs, tab)
+	return tab
+end
+
+function Tab:_card()
+	if self.card and self.card.Parent then
+		return self.card
+	end
+	local card = new("Frame", {
+		Parent = self.scroll,
+		Name = "Card",
+		LayoutOrder = nextOrder(self.scroll),
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundColor3 = C.CARD,
+		BackgroundTransparency = 0.35,
+		BorderSizePixel = 0,
+		ClipsDescendants = true,
+	})
+	round(card, 8)
+	new("UIStroke", {
+		Parent = card,
+		Color = C.STROKE,
+		Thickness = 1,
+		Transparency = 0.55,
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+	})
+	new("UIListLayout", { Parent = card, SortOrder = Enum.SortOrder.LayoutOrder })
+	self.card = card
+	return card
+end
+
+local function newRow(tab, h)
+	local card = tab:_card()
+	local r = new("Frame", {
+		Parent = card,
+		LayoutOrder = nextOrder(card),
+		Size = UDim2.new(1, 0, 0, h or 36),
+		BackgroundTransparency = 1,
+	})
+	new("Frame", {
+		Parent = r,
+		ZIndex = 1,
+		AnchorPoint = Vector2.new(0, 1),
+		Position = UDim2.new(0, 14, 1, -1),
+		Size = UDim2.new(1, -28, 0, 1),
+		BackgroundColor3 = C.DIV,
+		BorderSizePixel = 0,
+	})
+	return r
+end
+
+function Tab:Section(text)
+	new("TextLabel", {
+		Parent = self.scroll,
+		LayoutOrder = nextOrder(self.scroll),
+		Size = UDim2.new(1, 0, 0, 18),
+		BackgroundTransparency = 1,
+		Font = FONT_BOLD,
+		TextSize = 11,
+		TextColor3 = C.SUB,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = "  " .. string.upper(text),
+	})
+	self.card = nil
+end
+
+function Tab:Label(text)
+	local r = newRow(self, 0)
+	r.AutomaticSize = Enum.AutomaticSize.Y
+	local l = new("TextLabel", {
+		Parent = r,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = C.SUB,
+		TextWrapped = true,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Text = text,
+	})
+	new("UIPadding", {
+		Parent = l,
+		PaddingLeft = UDim.new(0, 14),
+		PaddingRight = UDim.new(0, 14),
+		PaddingTop = UDim.new(0, 10),
+		PaddingBottom = UDim.new(0, 10),
+	})
+	return { Set = function(t) l.Text = t end }
+end
+
+function Tab:Button(text, callback)
+	local r = newRow(self, 44)
+	local b = new("TextButton", {
+		Parent = r,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0.5, 0.5),
+		Size = UDim2.new(1, -28, 0, 28),
+		BackgroundColor3 = C.ELEVATED,
+		BackgroundTransparency = 0.2,
+		AutoButtonColor = false,
+		Text = text,
+		Font = FONT,
+		TextSize = 13,
+		TextColor3 = C.TEXT,
+	})
+	round(b, 7)
+	b.MouseEnter:Connect(function()
+		tw(b, QUINT, { BackgroundTransparency = 0 })
+	end)
+	b.MouseLeave:Connect(function()
+		tw(b, QUINT, { BackgroundTransparency = 0.2 })
+	end)
+	b.MouseButton1Down:Connect(function()
+		tw(b, TweenInfo.new(0.08), { Size = UDim2.new(1, -32, 0, 26) })
+	end)
+	b.MouseButton1Up:Connect(function()
+		tw(b, QUINT, { Size = UDim2.new(1, -28, 0, 28) })
+	end)
+	b.MouseButton1Click:Connect(function()
+		if callback then
+			task.spawn(callback)
+		end
+	end)
+	return { SetText = function(t) b.Text = t end }
+end
+
+function Tab:Toggle(text, default, callback)
+	local win = self.win
+	local r = newRow(self, 36)
+	label(r, text)
+	local track = new("Frame", {
+		Parent = r,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(38, 20),
+		BackgroundColor3 = C.OFF,
+		BorderSizePixel = 0,
+	})
+	round(track, "full")
+	local knob = new("Frame", {
+		Parent = track,
+		AnchorPoint = Vector2.new(0, 0.5),
+		Position = UDim2.new(0, 2, 0.5, 0),
+		Size = UDim2.fromOffset(16, 16),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+	})
+	round(knob, "full")
+	local btn = new("TextButton", { Parent = r, ZIndex = 3, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "" })
+
+	local state = default and true or false
+	local function paint(animate)
+		local info = animate and QUINT or INSTANT
+		tw(track, info, { BackgroundColor3 = state and win.accent or C.OFF })
+		tw(knob, info, {
+			Position = state and UDim2.new(1, -18, 0.5, 0) or UDim2.new(0, 2, 0.5, 0),
+			BackgroundColor3 = state and Color3.fromRGB(18, 18, 18) or Color3.new(1, 1, 1),
+		})
+	end
+	table.insert(win.painters, paint)
+	paint(false)
+	btn.MouseButton1Click:Connect(function()
+		state = not state
+		paint(true)
+		if callback then
+			task.spawn(callback, state)
+		end
+	end)
+	return {
+		Set = function(v)
+			state = v and true or false
+			paint(true)
+			if callback then
+				task.spawn(callback, state)
+			end
+		end,
+		Get = function()
+			return state
+		end,
+	}
+end
+
+function Tab:Slider(text, min, max, default, callback, step)
+	local win = self.win
+	step = step or 1
+	local r = newRow(self, 48)
+	label(r, text, { AnchorPoint = Vector2.new(0, 0), Position = UDim2.fromOffset(14, 6), Size = UDim2.new(0.6, -18, 0, 20) })
+	local val = label(r, "", {
+		AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -14, 0, 6),
+		Size = UDim2.new(0.4, -18, 0, 20),
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = C.DIM,
+		TextSize = 12,
+	})
+	local track = new("Frame", {
+		Parent = r,
+		Position = UDim2.new(0, 14, 0, 33),
+		Size = UDim2.new(1, -28, 0, 6),
+		BackgroundColor3 = C.OFF,
+		BorderSizePixel = 0,
+	})
+	round(track, "full")
+	local fill = new("Frame", { Parent = track, Size = UDim2.fromScale(0, 1), BackgroundColor3 = win.accent, BorderSizePixel = 0 })
+	round(fill, "full")
+	local knob = new("Frame", {
+		Parent = track,
+		AnchorPoint = Vector2.new(0.5, 0.5),
+		Position = UDim2.fromScale(0, 0.5),
+		Size = UDim2.fromOffset(14, 14),
+		BackgroundColor3 = Color3.new(1, 1, 1),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+	})
+	round(knob, "full")
+	local hit = new("TextButton", { Parent = r, ZIndex = 4, Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, Text = "" })
+
+	local value = math.clamp(default or min, min, max)
+	local function render()
+		local a = (value - min) / (max - min)
+		fill.Size = UDim2.fromScale(a, 1)
+		knob.Position = UDim2.fromScale(a, 0.5)
+		val.Text = fmt(value)
+	end
+	table.insert(win.painters, function()
+		fill.BackgroundColor3 = win.accent
+	end)
+	render()
+
+	local function set(v, fire)
+		v = math.clamp(math.floor(v / step + 0.5) * step, min, max)
+		if v == value then
+			return
+		end
+		value = v
+		render()
+		if fire and callback then
+			task.spawn(callback, value)
+		end
+	end
+	local function fromX(x)
+		local a = math.clamp((x - track.AbsolutePosition.X) / math.max(track.AbsoluteSize.X, 1), 0, 1)
+		set(min + (max - min) * a, true)
+	end
+
+	local dragging = false
+	hit.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			self.scroll.ScrollingEnabled = false
+			fromX(i.Position.X)
+		end
+	end)
+	table.insert(win.conns, UIS.InputChanged:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+			fromX(i.Position.X)
+		end
+	end))
+	table.insert(win.conns, UIS.InputEnded:Connect(function(i)
+		if dragging and (i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch) then
+			dragging = false
+			self.scroll.ScrollingEnabled = true
+		end
+	end))
+	if callback then
+		task.spawn(callback, value)
+	end
+	return {
+		Set = function(v)
+			set(v, true)
+		end,
+		Get = function()
+			return value
+		end,
+	}
+end
+
+function Tab:Input(text, placeholder, callback)
+	local r = newRow(self, 40)
+	label(r, text, { Size = UDim2.new(0.5, -18, 1, 0) })
+	local box = new("TextBox", {
+		Parent = r,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.new(0.45, 0, 0, 26),
+		BackgroundColor3 = C.ELEVATED,
+		BackgroundTransparency = 0.2,
+		ClearTextOnFocus = false,
+		PlaceholderText = placeholder or "",
+		PlaceholderColor3 = Color3.fromRGB(110, 110, 118),
+		Text = "",
+		Font = FONT,
+		TextSize = 12,
+		TextColor3 = C.TEXT,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		ClipsDescendants = true,
+	})
+	round(box, 6)
+	new("UIPadding", { Parent = box, PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 8) })
+	box.FocusLost:Connect(function(enter)
+		if callback then
+			task.spawn(callback, box.Text, enter)
+		end
+	end)
+	return {
+		Set = function(t)
+			box.Text = t
+		end,
+		Get = function()
+			return box.Text
+		end,
+	}
+end
+
+function Tab:Dropdown(text, options, default, callback)
+	local card = self:_card()
+	local holder = new("Frame", {
+		Parent = card,
+		LayoutOrder = nextOrder(card),
+		Size = UDim2.new(1, 0, 0, 36),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+	})
+	new("UIListLayout", { Parent = holder, SortOrder = Enum.SortOrder.LayoutOrder })
+	local head = new("TextButton", {
+		Parent = holder,
+		LayoutOrder = 1,
+		Size = UDim2.new(1, 0, 0, 36),
+		BackgroundTransparency = 1,
+		Text = "",
+	})
+	label(head, text)
+	local current = label(head, tostring(default or options[1] or ""), {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -30, 0.5, 0),
+		Size = UDim2.new(0.4, -18, 1, 0),
+		TextXAlignment = Enum.TextXAlignment.Right,
+		TextColor3 = C.DIM,
+		TextSize = 12,
+	})
+	local arrow = label(head, "v", {
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -12, 0.5, 0),
+		Size = UDim2.fromOffset(14, 14),
+		TextXAlignment = Enum.TextXAlignment.Center,
+		TextColor3 = C.DIM,
+		TextSize = 11,
+	})
+	local list = new("Frame", {
+		Parent = holder,
+		LayoutOrder = 2,
+		Size = UDim2.new(1, 0, 0, 0),
+		AutomaticSize = Enum.AutomaticSize.Y,
+		BackgroundTransparency = 1,
+		Visible = false,
+	})
+	new("UIListLayout", { Parent = list, SortOrder = Enum.SortOrder.LayoutOrder })
+
+	local selected = default or options[1]
+	for idx, opt in ipairs(options) do
+		local o = new("TextButton", {
+			Parent = list,
+			LayoutOrder = idx,
+			Size = UDim2.new(1, 0, 0, 30),
+			BackgroundColor3 = Color3.new(1, 1, 1),
+			BackgroundTransparency = 1,
+			AutoButtonColor = false,
+			Text = tostring(opt),
+			Font = FONT,
+			TextSize = 12,
+			TextColor3 = C.SUB,
+			TextXAlignment = Enum.TextXAlignment.Left,
+		})
+		new("UIPadding", { Parent = o, PaddingLeft = UDim.new(0, 26) })
+		o.MouseEnter:Connect(function()
+			tw(o, QUINT, { BackgroundTransparency = 0.94 })
+		end)
+		o.MouseLeave:Connect(function()
+			tw(o, QUINT, { BackgroundTransparency = 1 })
+		end)
+		o.MouseButton1Click:Connect(function()
+			selected = opt
+			current.Text = tostring(opt)
+			list.Visible = false
+			arrow.Text = "v"
+			if callback then
+				task.spawn(callback, opt)
+			end
+		end)
+	end
+	head.MouseButton1Click:Connect(function()
+		list.Visible = not list.Visible
+		arrow.Text = list.Visible and "^" or "v"
+	end)
+	return {
+		Set = function(v)
+			selected = v
+			current.Text = tostring(v)
+			if callback then
+				task.spawn(callback, v)
+			end
+		end,
+		Get = function()
+			return selected
+		end,
+	}
+end
+
+function Tab:Keybind(text, default, callback)
+	local win = self.win
+	local r = newRow(self, 36)
+	label(r, text)
+	local key = default
+	local badge = new("TextButton", {
+		Parent = r,
+		AnchorPoint = Vector2.new(1, 0.5),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(84, 22),
+		BackgroundColor3 = C.ELEVATED,
+		BackgroundTransparency = 0.2,
+		AutoButtonColor = false,
+		Text = key and key.Name or "None",
+		Font = FONT,
+		TextSize = 11,
+		TextColor3 = C.SUB,
+	})
+	round(badge, 6)
+	local conn
+	badge.MouseButton1Click:Connect(function()
+		if win.listening then
+			return
+		end
+		win.listening = true
+		badge.Text = "press a key…"
+		conn = UIS.InputBegan:Connect(function(i)
+			if i.UserInputType ~= Enum.UserInputType.Keyboard then
+				return
+			end
+			conn:Disconnect()
+			win.listening = false
+			if i.KeyCode ~= Enum.KeyCode.Escape then
+				key = i.KeyCode
+				if callback then
+					task.spawn(callback, key)
+				end
+			end
+			badge.Text = key and key.Name or "None"
+		end)
+	end)
+	return {
+		Get = function()
+			return key
+		end,
+	}
+end
+
+return UI
+end)()
+
+-------------------------------------------------------------------------
+-- Pengaturan
+-------------------------------------------------------------------------
+local S = {
+    Enabled      = false,
+    AntiMiss     = true,   -- kirim timestamp eksplisit ke pressLane (disarankan ON)
+    Adaptive     = true,   -- lookahead otomatis dari FPS
+    ManualMs     = 0,      -- geser lookahead (ms), bisa minus
+    FixedLookMs  = 25,     -- lookahead saat Adaptif OFF
+    MinLookMs    = 12,
+    MaxLookMs    = 120,
+    MaxErrMs     = 15,     -- error timestamp maksimum terhadap waktu note (Perfect = 50)
+    LateLimit    = 0.195,  -- MissWindow game = 0.2
+    HoldEndMs    = 30,     -- lepas hold sekian ms sebelum akhir (toleransi game = 100)
+    TapVisualMs  = 40,     -- lane tetap "menyala" sekian ms setelah tap (visual saja)
+    MaxTries     = 12,
+}
+
+-------------------------------------------------------------------------
+-- Statistik FPS / ping
+-------------------------------------------------------------------------
+local avgDt, spikeDt, pingMs = 1 / 60, 1 / 60, 0
+local pingTimer = 0
+
+local function updateStats(dt)
+    dt = math.clamp(dt, 1 / 480, 1.0)
+    avgDt = avgDt + (math.min(dt, 0.25) - avgDt) * 0.08
+    -- spike: naik instan, turun pelan (separuh sekitar 45 frame)
+    spikeDt = math.max(spikeDt * 0.985, dt)
+    pingTimer = pingTimer + dt
+    if pingTimer >= 0.5 then
+        pingTimer = 0
+        local ok, p = pcall(function() return LP:GetNetworkPing() end)
+        if ok and type(p) == "number" then
+            local sample = p * 1000
+            if pingMs == 0 then pingMs = sample end
+            pingMs = pingMs + (sample - pingMs) * 0.3
+        end
+    end
+end
+
+local function currentLook()
+    local manual = S.ManualMs / 1000
+    local maxL = S.MaxLookMs / 1000
+    if not S.Adaptive then
+        return math.clamp(S.FixedLookMs / 1000 + manual, 0, maxL)
+    end
+    local base = math.max(avgDt * 1.2, spikeDt * 0.85)
+    return math.clamp(base + manual, S.MinLookMs / 1000, maxL)
+end
+
+-------------------------------------------------------------------------
+-- Cari fungsi engine game
+-------------------------------------------------------------------------
+local Engine = nil          -- { time, press (boleh nil), notesIdx, notes }
+local engineReason = "mencari..."
+local finding = false
+
+local function hasConsts(f, list)
+    local ok, c = pcall(debug.getconstants, f)
+    if not ok or type(c) ~= "table" then return false end
+    local set = {}
+    for _, v in pairs(c) do set[v] = true end
+    for _, k in ipairs(list) do
+        if not set[k] then return false end
+    end
+    return true
+end
+
+local function fromEngineScript(f)
+    local ok, src = pcall(debug.info, f, "s")
+    if ok and type(src) == "string" then
+        return src:find("RhythmEngineClient", 1, true) ~= nil
+    end
+    local ok2, env = pcall(getfenv, f)
+    if ok2 and type(env) == "table" then
+        local sc = rawget(env, "script")
+        if typeof(sc) == "Instance" then return sc.Name == "RhythmEngineClient" end
+    end
+    return true
+end
+
+local function getUp(f, i)
+    local ok, a, b = pcall(debug.getupvalue, f, i)
+    if not ok then return nil end
+    if type(a) == "string" and b ~= nil then return b end
+    return a
+end
+
+local function isNotes(t)
+    if type(t) ~= "table" then return false end
+    local f = rawget(t, 1)
+    return type(f) == "table" and type(rawget(f, "Time")) == "number"
+        and rawget(f, "Lane") ~= nil and rawget(f, "_judged") ~= nil
+end
+
+local function unjudgedCount(t)
+    local c = 0
+    for i = 1, #t do
+        local n = t[i]
+        if type(n) == "table" and not n._judged then c = c + 1 end
+    end
+    return c
+end
+
+local function scanNotes()
+    local ok, gc = pcall(getgc, true)
+    if not ok or type(gc) ~= "table" then return nil end
+    local best, bestC = nil, 0
+    for _, t in ipairs(gc) do
+        if type(t) == "table" and isNotes(t) then
+            local c = unjudgedCount(t)
+            if c > bestC then best, bestC = t, c end
+        end
+    end
+    return best
+end
+
+local function findEngine()
+    if not getgc then return nil, "executor tanpa getgc" end
+    local ok, gc = pcall(getgc, true)
+    if not ok or type(gc) ~= "table" then return nil, "getgc gagal" end
+    local timeFn, press, nf = nil, nil, 0
+    for _, f in ipairs(gc) do
+        if type(f) == "function" then
+            nf = nf + 1
+            local isL = true
+            if islclosure then
+                local o, r = pcall(islclosure, f)
+                isL = o and r
+            end
+            if isL and not (isexecutorclosure and isexecutorclosure(f)) then
+                if not timeFn and hasConsts(f, { "SegmentOffset", "TimePosition" }) and fromEngineScript(f) then
+                    timeFn = f
+                elseif not press and hasConsts(f, { "overstrum", "WrongSound" }) and fromEngineScript(f) then
+                    press = f
+                end
+                if timeFn and press then break end
+            end
+        end
+    end
+    if nf == 0 then return nil, "getgc tanpa fungsi" end
+    if not timeFn then return nil, "fungsi waktu tidak ketemu (" .. nf .. " fn)" end
+    return { time = timeFn, press = press, notesIdx = 6 }, "siap" .. (press and "" or " (tanpa pressLane)")
+end
+
+local scanAt = 0
+local function getNotes(E)
+    if E.press then
+        local v = getUp(E.press, E.notesIdx)
+        if isNotes(v) then return v end
+        for i = 1, 80 do
+            local x = getUp(E.press, i)
+            if isNotes(x) then
+                E.notesIdx = i
+                return x
+            end
+        end
+    end
+    local now = os.clock()
+    if now >= scanAt then
+        scanAt = now + (E.notes and 2 or 1)
+        E.notes = scanNotes()
+    end
+    return E.notes
+end
+
+local function startFind(delay)
+    if finding then return end
+    finding = true
+    task.spawn(function()
+        task.wait(delay or 0)
+        local ok, e, r = pcall(findEngine)
+        if ok then
+            Engine = e
+            engineReason = r or "tidak ketemu"
+        else
+            Engine = nil
+            engineReason = "error: " .. tostring(e)
+        end
+        finding = false
+    end)
+end
+
+-------------------------------------------------------------------------
+-- Input
+-------------------------------------------------------------------------
+local Router, ModeMgr
+pcall(function()
+    local m = RepStorage:WaitForChild("Modules", 5)
+    Router  = require(m:WaitForChild("InputRouter", 5))
+    ModeMgr = require(m:WaitForChild("ModeManager", 5))
+end)
+
+-- ts = waktu hit yang dilaporkan ke engine (detik lagu). nil = pakai waktu sekarang.
+-- Panggil pressLane dengan identity script game (2), lalu kembalikan identity executor.
+local setIdentity = setthreadidentity or setidentity or setthreadcontext
+local getIdentity = getthreadidentity or getidentity or getthreadcontext
+
+local function gamePress(...)
+    local old = getIdentity and getIdentity()
+    if not (setIdentity and old) then
+        return Engine.press(...)
+    end
+    setIdentity(2)
+    local ok, err = pcall(Engine.press, ...)
+    setIdentity(old)
+    if not ok then error(err, 0) end
+end
+
+-- penghitung sinyal animasi yang dikirim engine (diagnosa)
+local animCount = 0
+local animConn
+task.spawn(function()
+    pcall(function()
+        local m = RepStorage:WaitForChild("Modules", 5)
+        local signal = require(m:WaitForChild("LocalPerformanceSignal", 5))
+        animConn = signal.Event:Connect(function() animCount = animCount + 1 end)
+    end)
+end)
+
+local function doPress(lane, ts)
+    if S.AntiMiss and Engine and Engine.press then
+        gamePress(lane, nil, nil, nil, ts)
+    elseif Router and Router.HandlePress then
+        Router.HandlePress(lane)
+    elseif Engine and Engine.press then
+        Engine.press(lane)
+    end
+end
+
+local function doRelease(lane)
+    if Router and Router.HandleRelease then
+        Router.HandleRelease(lane)
+    end
+end
+
+-------------------------------------------------------------------------
+-- Logika utama
+-------------------------------------------------------------------------
+local active    = {}   -- [lane] = note hold yang sedang kita tahan
+local releaseAt = {}   -- [lane] = os.clock untuk melepas tap (visual)
+local tries     = setmetatable({}, { __mode = "k" })
+local nextTry   = setmetatable({}, { __mode = "k" })
+local gapOf     = setmetatable({}, { __mode = "k" })
+local lastNotes, lastCount, cursor, sorted = nil, 0, 1, true
+local statusText = "Engine: mencari..."
+local errCount, hitCount, lateMax = 0, 0, 0
+
+local function resetState()
+    for lane in pairs(active) do pcall(doRelease, lane) end
+    for lane in pairs(releaseAt) do pcall(doRelease, lane) end
+    active, releaseAt = {}, {}
+    cursor = 1
+end
+
+-- jarak ke note tetangga di lane yang sama (supaya timestamp tidak salah pilih note)
+local function prepare(notes)
+    gapOf = setmetatable({}, { __mode = "k" })
+    local last = {}
+    local prev = -math.huge
+    local isSorted = true
+    for i = 1, #notes do
+        local n = notes[i]
+        local tm = n.Time
+        if type(tm) ~= "number" or tm < prev then isSorted = false end
+        if type(tm) == "number" then prev = tm end
+        if n.Lane ~= nil then
+            local p = last[n.Lane]
+            if p and type(tm) == "number" and type(p.Time) == "number" then
+                local g = math.abs(tm - p.Time)
+                if g < (gapOf[n] or math.huge) then gapOf[n] = g end
+                if g < (gapOf[p] or math.huge) then gapOf[p] = g end
+            end
+            last[n.Lane] = n
+        end
+    end
+    lastCount = #notes
+    return isSorted
+end
+
+local function stampFor(n, t)
+    local err = S.MaxErrMs / 1000
+    local g = gapOf[n]
+    if g then err = math.min(err, g * 0.35) end
+    return n.Time + math.clamp(t - n.Time, -err, err)
+end
+
+local function releaseHoldIfDue(lane, t)
+    local n = active[lane]
+    if not n then return true end
+    if not n._holding then
+        active[lane] = nil
+        return true
+    end
+    if t >= n.Time + (n.Duration or 0) - S.HoldEndMs / 1000 then
+        active[lane] = nil
+        doRelease(lane)
+        return true
+    end
+    return false
+end
+
+local function step()
+    if not S.Enabled then return end
+
+    local E = Engine
+    if not E then
+        statusText = "Engine: " .. engineReason
+        if not finding then startFind(2) end
+        return
+    end
+    if ModeMgr and ModeMgr.IsFreePlay and ModeMgr.IsFreePlay() then
+        statusText = "Mode FreePlay (auto berhenti)"
+        return
+    end
+
+    local t = E.time()
+    if type(t) ~= "number" then return end
+    local notes = getNotes(E)
+    if not notes then
+        if lastNotes then resetState() lastNotes = nil end
+        statusText = "Menunggu lagu..."
+        return
+    end
+
+    if notes ~= lastNotes then
+        resetState()
+        lastNotes = notes
+        sorted = prepare(notes)
+    elseif #notes ~= lastCount then
+        if #notes < lastCount then cursor = 1 end
+        sorted = prepare(notes)
+    end
+
+    local look  = currentLook()
+    local tt    = t + look
+    local now   = os.clock()
+    local total = #notes
+    statusText = string.format("Main | note %d | hit %d | %s", total, hitCount, E.press and "pL" or "gc")
+
+    -- 1) lepas hold yang sudah waktunya
+    for lane in pairs(active) do releaseHoldIfDue(lane, t) end
+
+    -- 2) lepas tap (visual) tanpa mengganggu hold
+    for lane, at in pairs(releaseAt) do
+        if active[lane] then
+            releaseAt[lane] = nil
+        elseif now >= at then
+            releaseAt[lane] = nil
+            doRelease(lane)
+        end
+    end
+
+    -- 3) majukan cursor melewati note yang sudah selesai
+    if sorted then
+        while cursor <= total do
+            local n = notes[cursor]
+            if (n._judged or n._hidden) and not n._holding then
+                cursor = cursor + 1
+            else
+                break
+            end
+        end
+    end
+
+    -- 4) kumpulkan semua note yang jatuh tempo
+    local due, nd = {}, 0
+    local i = sorted and cursor or 1
+    while i <= total do
+        local n = notes[i]
+        local tm = n.Time
+        if type(tm) == "number" then
+            if sorted and tm > tt + 0.001 then break end
+            if tm <= tt + 0.001
+                and not (n._judged or n._hidden or n._holding)
+                and n.Lane ~= nil
+                and (t - tm) <= S.LateLimit
+                and (tries[n] or 0) < S.MaxTries
+                and now >= (nextTry[n] or 0) then
+                nd = nd + 1
+                due[nd] = n
+            end
+        end
+        i = i + 1
+    end
+    if nd == 0 then return end
+    if nd > 1 then
+        table.sort(due, function(a, b) return a.Time < b.Time end)
+    end
+
+    -- 5) tekan berurutan (urut waktu), tiap note dengan timestamp-nya sendiri
+    local tapHold = S.TapVisualMs / 1000
+    for k = 1, nd do
+        local n = due[k]
+        local lane = n.Lane
+        if releaseHoldIfDue(lane, t) and not n._judged and not n._hidden and not n._holding then
+            tries[n] = (tries[n] or 0) + 1
+            nextTry[n] = now + 0.02
+            local late = t - n.Time
+            if late > lateMax then lateMax = late end
+
+            local ts = S.AntiMiss and stampFor(n, t) or nil
+            doPress(lane, ts)
+
+            if n._holding then
+                active[lane] = n
+                releaseAt[lane] = nil
+                hitCount = hitCount + 1
+            elseif n._judged then
+                hitCount = hitCount + 1
+                if not active[lane] then releaseAt[lane] = now + tapHold end
+            end
+        end
+    end
+end
+
+-------------------------------------------------------------------------
+-- UI (Novoline)
+-------------------------------------------------------------------------
+local Destroy -- didefinisikan di bawah
+
+local function makeGui()
+    local win = UI.new({ Title = "AutoRhythm", Name = "AutoRhythmGui", Keybind = Enum.KeyCode.RightShift })
+    local autoKey = Enum.KeyCode.F6
+
+    -- Main
+    local main = win:Tab("Main", "Auto Rhythm v2")
+    main:Section("Kontrol")
+    local autoToggle = main:Toggle("Auto play", S.Enabled, function(v)
+        S.Enabled = v
+        if v then
+            hitCount, lateMax = 0, 0
+            if not Engine then
+                engineReason = "mencari..."
+                startFind(0)
+            end
+        else
+            resetState()
+        end
+        win:Notify("AutoRhythm", v and "Auto ON" or "Auto OFF", 2, v and "success" or "gray")
+    end)
+    main:Toggle("Anti-Miss", S.AntiMiss, function(v) S.AntiMiss = v end)
+    main:Section("Status")
+    local stat = main:Label("Engine: mencari...")
+    main:Button("Cari ulang engine", function()
+        if finding then return end
+        resetState()
+        Engine, lastNotes = nil, nil
+        engineReason = "mencari..."
+        startFind(0)
+    end)
+
+    -- Timing
+    local timing = win:Tab("Timing", "Lookahead dan jendela hit")
+    local function slider(label, key, min, max)
+        timing:Slider(label, min, max, S[key], function(v) S[key] = v end)
+    end
+    timing:Section("Lookahead")
+    timing:Toggle("Adaptif FPS", S.Adaptive, function(v) S.Adaptive = v end)
+    slider("Geser (ms)", "ManualMs", -60, 60)
+    slider("Lookahead tetap, Adaptif OFF (ms)", "FixedLookMs", 0, 120)
+    slider("Lookahead minimum (ms)", "MinLookMs", 0, 30)
+    slider("Lookahead maksimum (ms)", "MaxLookMs", 40, 200)
+    timing:Section("Hit")
+    slider("Error timestamp maks (ms)", "MaxErrMs", 0, 45)
+    slider("Lepas hold sebelum akhir (ms)", "HoldEndMs", 0, 90)
+    slider("Nyala lane setelah tap (ms)", "TapVisualMs", 0, 120)
+    slider("Percobaan maks per note", "MaxTries", 1, 30)
+
+    -- Settings
+    local settings = win:Tab("Settings", "Keybind dan lainnya")
+    settings:Section("Keybind")
+    settings:Keybind("Tampil / sembunyi UI", win.keybind, function(k) win.keybind = k end)
+    settings:Keybind("Auto play ON / OFF", autoKey, function(k) autoKey = k end)
+    settings:Section("Script")
+    settings:Button("Unload", function() Destroy() end)
+
+    table.insert(win.conns, UIS.InputBegan:Connect(function(i, gp)
+        if gp or win.listening then return end
+        if i.KeyCode == autoKey then autoToggle.Set(not autoToggle.Get()) end
+    end))
+
+    local acc = 0
+    table.insert(win.conns, RunService.Heartbeat:Connect(function(dt)
+        acc = acc + dt
+        if acc < 0.25 then return end
+        acc = 0
+        stat.Set(string.format(
+            "FPS %d  |  spike %d ms\nPing %d ms (tidak dipakai)\nLook %d ms  |  telat max %d ms\nSinyal animasi %d  |  hit %d\n%s",
+            math.floor(1 / avgDt + 0.5), math.floor(spikeDt * 1000 + 0.5),
+            math.floor(pingMs + 0.5), math.floor(currentLook() * 1000 + 0.5),
+            math.floor(lateMax * 1000 + 0.5), animCount, hitCount,
+            S.Enabled and statusText or ("Auto OFF  |  " .. engineReason)))
+    end))
+
+    win:Open("Main")
+    win:Notify("AutoRhythm v2", "RightShift: UI  |  F6: auto play", 5, "blue")
+    return win
+end
+
+-------------------------------------------------------------------------
+-- Start / Destroy
+-------------------------------------------------------------------------
+local window = makeGui()
+local conns = {}
+
+local function safeStep()
+    local ok, err = pcall(step)
+    if not ok then
+        errCount = errCount + 1
+        statusText = "Error #" .. errCount
+        if errCount <= 3 then warn("[AutoRhythm]", err) end
+        Engine = nil
+        engineReason = "error, cari ulang..."
+    end
+end
+
+function Destroy()
+    S.Enabled = false
+    pcall(resetState)
+    if animConn then animConn:Disconnect() end
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    if window then pcall(function() window:Destroy() end) window = nil end
+    genv.AutoRhythm = nil
+end
+
+-- PreRender jalan sebelum Heartbeat game (tempat game menandai Miss), jadi note
+-- yang telat karena frame drop masih sempat ditekan. Heartbeat sebagai cadangan.
+local okPre, preSignal = pcall(function() return RunService.PreRender end)
+if not okPre or not preSignal then preSignal = RunService.RenderStepped end
+table.insert(conns, preSignal:Connect(function(dt)
+    updateStats(dt)
+    safeStep()
+end))
+table.insert(conns, RunService.Heartbeat:Connect(function()
+    safeStep()
+end))
+
+genv.AutoRhythm = { Destroy = Destroy, Settings = S }
+
+startFind(0)
