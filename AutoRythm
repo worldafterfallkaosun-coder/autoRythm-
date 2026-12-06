@@ -1,5 +1,5 @@
 --[[
-    AutoRhythm v2.12  |  Sistem Ritme V3 (PlaceId 92723157678288)  |  Luau, executor (Delta)
+    AutoRhythm v2.13  |  Sistem Ritme V3 (PlaceId 92723157678288)  |  Luau, executor (Delta)
 
     Pakai    : jalankan seluruh file setelah masuk game.
     Tombol   : RightShift = tampil / sembunyi UI, F6 = auto play ON / OFF (bisa diganti di Settings).
@@ -17,6 +17,11 @@
       3. Auto play         statistik, jembatan engine, logika tekan
       4. Fitur performa    Anti-Lag, player lain, map polos, cull jarak, lane game
       5. Menu dan start
+
+    v2.13  (main lama)
+        - Catatan alat / part yang sudah hilang dilepas, tidak menumpuk lagi.
+        - Alat bersama yang dikembalikan ke stand terlihat lagi.
+        - Baru: batasi dan bersihkan cache lagu game, plus angka memori (tab Anti-Lag).
 
     v2.12
       Perbaikan
@@ -55,7 +60,7 @@ local Lighting     = game:GetService("Lighting")
 local Workspace    = game:GetService("Workspace")
 local LP           = Players.LocalPlayer
 
-local VERSION = "2.12"
+local VERSION = "2.13"
 
 local Settings = {
     Enabled     = false,
@@ -2205,7 +2210,7 @@ local Bridge = (function()
     local B = { engine = nil, reason = "mencari...", finding = false, animCount = 0 }
     -- B.engine = { time = fn, press = fn | nil, notesIdx = n, confirmed = bool, fallback = notes }
 
-    local router, modeManager, settingsState
+    local router, modeManager, settingsState, stemCache
     local onModules, modulesReady = {}, false
     local failures, retryAt, generation = 0, 0, 0
     local probeAt, scanAt = 0, 0
@@ -2226,6 +2231,7 @@ local Bridge = (function()
             router = load("InputRouter")
             modeManager = load("ModeManager")
             settingsState = load("SettingsState")
+            stemCache = load("StemCache")
             -- penghitung sinyal animasi yang dikirim engine (diagnosa)
             local signal = load("LocalPerformanceSignal")
             if signal and alive then
@@ -2255,6 +2261,10 @@ local Bridge = (function()
 
     function B.settingsState()
         return settingsState
+    end
+
+    function B.stemCache()
+        return stemCache
     end
 
     function B.isFreePlay()
@@ -3206,6 +3216,119 @@ local AntiLag = (function()
     return M
 end)()
 
+---------------------------------------- cache lagu game (modul StemCache)
+-- Game menahan audio sampai 14 lagu (PC) atau 6 lagu (HP), jadi memori naik selama main lama.
+-- Hanya memakai API modulnya sendiri: Configure (batas), ReleaseIdle (buang), Stats (angka).
+local SongCache = (function()
+    local M = { Limited = false, Max = 4 }
+    local IDLE_SECONDS = 60
+    local original -- batas asli game, dicatat sebelum pertama kali diubah
+
+    local function memoryMb()
+        local ok, mb = pcall(function()
+            return game:GetService("Stats"):GetTotalMemoryUsageMb()
+        end)
+        return ok and type(mb) == "number" and mb or nil
+    end
+    local startMemory = memoryMb()
+
+    -- stats, modul | nil, alasan
+    local function access()
+        local cache = Bridge.stemCache()
+        if not (cache and type(cache.Stats) == "function") then
+            return nil, "modul StemCache tidak ditemukan"
+        end
+        local ok, stats = asGame(cache.Stats)
+        if not (ok and type(stats) == "table") then
+            return nil, "StemCache tidak bisa dibaca"
+        end
+        -- audio ada di pool game tapi modul kita kosong: executor memberi salinan terpisah
+        local pool = RepStorage:FindFirstChild("StemWarmPool")
+        if stats.assets == 0 and pool and #pool:GetChildren() > 0 then
+            return nil, "executor memuat salinan modul terpisah, pakai /fixlag"
+        end
+        return stats, cache
+    end
+
+    local function apply()
+        local stats, cache = access()
+        if not stats then
+            return false, cache
+        end
+        if type(cache.Configure) ~= "function" then
+            return false, "StemCache.Configure tidak ada"
+        end
+        if M.Limited then
+            original = original or stats.maxPinnedSongs
+            asGame(cache.Configure, { MaxPinnedSongs = math.min(M.Max, original or M.Max) })
+        elseif original then
+            asGame(cache.Configure, { MaxPinnedSongs = original })
+            original = nil
+        end
+        return true
+    end
+
+    function M.Limit(value)
+        M.Limited = value and true or false
+        return apply()
+    end
+
+    function M.SetMax(value)
+        M.Max = round(value)
+        if M.Limited then
+            apply()
+        end
+    end
+
+    -- buang lagu yang sudah lama tidak dipakai, sekarang juga
+    function M.Clean()
+        local stats, cache = access()
+        if not stats then
+            return false, cache
+        end
+        if type(cache.ReleaseIdle) ~= "function" then
+            return false, "StemCache.ReleaseIdle tidak ada"
+        end
+        -- sama seperti /fixlag game: audio yang dipakai Sound di Workspace tidak dibuang
+        local inUse = {}
+        for _, object in ipairs(Workspace:GetDescendants()) do
+            if object:IsA("Sound") and object.SoundId ~= "" then
+                inUse[object.SoundId] = true
+            end
+        end
+        local ok, groups, assets = asGame(cache.ReleaseIdle, inUse, IDLE_SECONDS)
+        if not ok then
+            return false, tostring(groups)
+        end
+        return true, string.format("%d lagu lama dibuang (%d audio)", groups or 0, assets or 0)
+    end
+
+    function M.Status()
+        local stats, reason = access()
+        local text
+        if stats then
+            text = string.format("Cache lagu: %d grup, %d audio  |  batas %d lagu",
+                stats.groups or 0, stats.assets or 0, stats.maxPinnedSongs or 0)
+        else
+            text = "Cache lagu: " .. reason
+        end
+        local mb = memoryMb()
+        if mb then
+            startMemory = startMemory or mb
+            text = text .. string.format("\nMemori %d MB  |  saat script mulai %d MB", round(mb), round(startMemory))
+        end
+        return text
+    end
+
+    function M.Shutdown()
+        if M.Limited then
+            pcall(M.Limit, false)
+        end
+    end
+
+    return M
+end)()
+
 ---------------------------------------- player lain
 -- Karakter: Transparency lokal pada part, LocalTransparencyModifier pada Decal, nama di atas
 -- kepala, partikel, dan cahaya dimatikan (properti yang tidak dipakai ZoneCharacterCulling).
@@ -3222,7 +3345,7 @@ local HidePlayers = (function()
     local connections = {}
     local decalProperty
     local sweepTimer, sweepIndex, sweepCount = 0, 0, 0
-    local sweepObjects, sweepPatches = {}, {}
+    local sweepObjects, sweepPatches, sweepCharacters = {}, {}, {}
 
     local function freeze(entry, part)
         entry.frozen:set(part, "Anchored", true)
@@ -3253,6 +3376,7 @@ local HidePlayers = (function()
 
     local function clearCharacter(entry)
         entry.token = entry.token + 1
+        entry.character = nil
         if entry.descendant then
             entry.descendant:Disconnect()
             entry.descendant = nil
@@ -3267,6 +3391,7 @@ local HidePlayers = (function()
             return
         end
         local token = entry.token
+        entry.character = character
         -- aksesori / efek yang muncul belakangan ikut disembunyikan
         entry.descendant = character.DescendantAdded:Connect(function(object)
             pcall(hide, entry, object)
@@ -3301,15 +3426,20 @@ local HidePlayers = (function()
         end
     end
 
-    -- kalau game menimpa nilainya, pasang lagi: daftar disalin tiap 1,5 detik lalu diperiksa
-    -- 200 objek per frame supaya tidak ada hitch di server ramai
+    -- daftar disalin tiap 1,5 detik lalu diperiksa 200 objek per frame supaya tidak ada hitch.
+    -- Masih di karakter: pasang lagi kalau game menimpa nilainya. Sudah keluar (alat dihancurkan
+    -- atau dikembalikan ke stand): pulihkan dan lupakan, supaya catatan tidak menumpuk.
     local function sweep(dt)
         if sweepIndex < sweepCount then
             local stop = math.min(sweepIndex + 200, sweepCount)
             for i = sweepIndex + 1, stop do
-                local patch, object = sweepPatches[i], sweepObjects[i]
-                sweepPatches[i], sweepObjects[i] = nil, nil
-                pcall(patch.enforce, patch, object)
+                local patch, object, character = sweepPatches[i], sweepObjects[i], sweepCharacters[i]
+                sweepPatches[i], sweepObjects[i], sweepCharacters[i] = nil, nil, nil
+                if character and object:IsDescendantOf(character) then
+                    pcall(patch.enforce, patch, object)
+                else
+                    pcall(patch.revert, patch, object)
+                end
             end
             sweepIndex = stop
             return
@@ -3323,6 +3453,7 @@ local HidePlayers = (function()
             for object in pairs(entry.patch.items) do
                 sweepCount = sweepCount + 1
                 sweepPatches[sweepCount], sweepObjects[sweepCount] = entry.patch, object
+                sweepCharacters[sweepCount] = entry.character
             end
         end
     end
@@ -3351,6 +3482,7 @@ local HidePlayers = (function()
         sweepIndex, sweepCount = 0, 0
         table.clear(sweepObjects)
         table.clear(sweepPatches)
+        table.clear(sweepCharacters)
         for _, player in ipairs(Players:GetPlayers()) do
             untrack(player)
         end
@@ -3472,12 +3604,14 @@ end)()
 ---------------------------------------- kerangka fitur Workspace.Map
 -- ON: proses semua turunan Map bertahap, termasuk yang baru muncul (streaming).
 -- OFF: pulihkan bertahap. Kalau dinyalakan lagi saat memulihkan, mulai setelah selesai.
-local function mapFeature(visit, restore)
-    local F = { On = false, NoMap = false, Busy = false }
+-- prune(map, stillValid), opsional: dipanggil tiap 10 detik untuk melepas objek yang sudah keluar.
+local function mapFeature(visit, restore, prune)
+    local F = { On = false, NoMap = false, Busy = false, Map = nil }
     local token, added = 0, nil
 
     local function start()
         local map = Workspace:FindFirstChild("Map")
+        F.Map = map
         F.NoMap = map == nil
         if not map then
             return
@@ -3486,9 +3620,20 @@ local function mapFeature(visit, restore)
         added = map.DescendantAdded:Connect(function(object)
             pcall(visit, object)
         end)
-        task.spawn(forChunks, map:GetDescendants(), 500, function()
-            return token == mine
-        end, visit)
+        local function current()
+            return alive and token == mine
+        end
+        task.spawn(forChunks, map:GetDescendants(), 500, current, visit)
+        if prune then
+            task.spawn(function()
+                while current() do
+                    task.wait(10)
+                    if current() then
+                        pcall(prune, map, current)
+                    end
+                end
+            end)
+        end
     end
 
     function F.Enable(value)
@@ -3580,6 +3725,26 @@ local PlainMap = (function()
         forChunks(list, 500, nil, function(entry)
             entry[1].Parent = entry[2]
         end)
+    end, function(map, stillValid)
+        -- panggung / part yang sudah dikeluarkan dari map tidak perlu diingat lagi
+        forChunks(patch:objects(), 500, stillValid, function(object)
+            if not object:IsDescendantOf(map) then
+                patch:revert(object)
+            end
+        end)
+        if not stillValid() then
+            return
+        end
+        for i = #detached, 1, -1 do
+            local entry = detached[i]
+            if not entry[2]:IsDescendantOf(map) then
+                detached[i] = detached[#detached]
+                detached[#detached] = nil
+                pcall(function()
+                    entry[1].Parent = entry[2]
+                end)
+            end
+        end
     end)
 
     function F.Status()
@@ -3690,10 +3855,10 @@ local MapCull = (function()
             end
             local part = parts[index]
             done = done + 1
-            if part.Parent then
+            if F.Map and part:IsDescendantOf(F.Map) then
                 index = index + 1
                 pcall(check, part, x, y, z, hideAt, showAt)
-            else -- part hilang (streaming): kembalikan dulu, lalu buang dari daftar
+            else -- part keluar dari map (streaming / ganti panggung): kembalikan, buang dari daftar
                 showPart(part)
                 listed[part] = nil
                 parts[index] = parts[#parts]
@@ -3759,7 +3924,7 @@ local LaneHider = (function()
             end
         end
         for frame, entry in pairs(entries) do
-            if not frame.Parent then
+            if not frame:IsDescendantOf(gui) then
                 entry.connection:Disconnect()
                 entries[frame] = nil
             end
@@ -4016,6 +4181,21 @@ local function buildMenu()
         win:Notify("Anti-Lag", ok and "/fixlag dikirim (jangan saat lagu main)" or ("Gagal: " .. tostring(err)),
             3, ok and "blue" or "error")
     end)
+    lag:Toggle("Batasi cache lagu (main lama)", SongCache.Limited, function(v)
+        local ok, reason = SongCache.Limit(v)
+        if not ok then
+            win:Notify("Cache lagu", "Gagal: " .. tostring(reason), 4, "error")
+            return
+        end
+        notify("Cache lagu", v, "Batas " .. SongCache.Max .. " lagu, berlaku saat lagu berikutnya dimuat",
+            "Batas bawaan game dipakai lagi", 4, "blue")
+    end)
+    lag:Slider("Maks lagu disimpan", 3, 14, SongCache.Max, SongCache.SetMax)
+    lag:Button("Bersihkan cache lagu sekarang", function()
+        local ok, message = SongCache.Clean()
+        win:Notify("Cache lagu", ok and message or ("Gagal: " .. tostring(message)), 4, ok and "success" or "error")
+    end)
+    local cacheStatus = lag:Label(SongCache.Status())
     lag:Section("Status")
     local lagStatus = lag:Label(AntiLag.Status())
     AntiLag.onAuto = function(level)
@@ -4067,6 +4247,7 @@ local function buildMenu()
             plainStatus.Set(PlainMap.Status())
             cullStatus.Set(MapCull.Status())
             laneStatus.Set(LaneHider.Status())
+            cacheStatus.Set(SongCache.Status())
         end
     end)
 
@@ -4079,7 +4260,7 @@ local started, startError = pcall(function()
     buildMenu()
 
     -- urutan bersih-bersih dari bawah ke atas: loop berhenti, auto dilepas, fitur dipulihkan, UI
-    for _, feature in ipairs({ AntiLag, HidePlayers, PlainMap, MapCull, LaneHider }) do
+    for _, feature in ipairs({ AntiLag, SongCache, HidePlayers, PlainMap, MapCull, LaneHider }) do
         onCleanup(feature.Shutdown)
     end
     onCleanup(function()
